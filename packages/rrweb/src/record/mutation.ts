@@ -35,6 +35,40 @@ import dom from '@rrweb/utils';
 const moveKey = (id: number, parentId: number) => `${id}@${parentId}`;
 
 /**
+ * [p27-c1] Per-emit payload, aligned with the shape consumed by
+ * `observerParam['mutationCb']`.
+ */
+type EmitPayload = Parameters<observerParam['mutationCb']>[0];
+
+/**
+ * [p27-c1] Per-emit working state, promoted 1:1 from the former `emit`
+ * locals (cursor variables and reusable computations of the addedSet
+ * main loop).
+ *
+ * C1 (pure refactor, zero behavior change): `advance()` executes
+ * single-shot and `finalizeSession()` finishes synchronously — the
+ * observable behavior is statement-for-statement identical to the
+ * former monolithic `emit`.
+ *
+ * C2 (time slicing) will drive `advance()` tick-by-tick under a time
+ * budget, resuming from the session state fields.
+ */
+interface EmitSession {
+  adds: addedNodeMutation[];
+  addedIds: Set<number>;
+  /** addedSet main-loop cursor & reused computations (former emit locals) */
+  n: Node | null;
+  parentNode: Node | null;
+  parentId: number;
+  nextSibling: Node | null;
+  ancestorBad: boolean;
+  missingParents: Set<Node>;
+  iter: Iterator<Node> | null;
+  curr: IteratorResult<Node> | null;
+  payload: EmitPayload | null;
+}
+
+/**
  * controls behaviour of a MutationObserver
  */
 export default class MutationBuffer {
@@ -94,6 +128,11 @@ export default class MutationBuffer {
   private shadowDomManager: observerParam['shadowDomManager'];
   private processedNodeManager: observerParam['processedNodeManager'];
 
+  /**
+   * [p27-c1] emit 会话态（原 emit 局部工作量的容器）。
+   */
+  private session: EmitSession | null = null;
+
   public init(options: MutationBufferParam) {
     (
       [
@@ -151,157 +190,179 @@ export default class MutationBuffer {
     this.emit(); // clears buffer if not locked/frozen
   };
 
+  /**
+   * [p27-c1] Orchestrator: begin → advance (single-shot in C1) → finalize.
+   * Behavior identical to the former monolithic `emit`.
+   */
   public emit = () => {
     if (this.frozen || this.locked) {
       return;
     }
 
+    const s = this.beginSession();
+    const payload = this.advance(s);
+    this.finalizeSession(payload);
+  };
+
+  private beginSession(): EmitSession {
     // delay any modification of the mirror until this function
     // so that the mirror for takeFullSnapshot doesn't get mutated while it's event is being processed
+    const s: EmitSession = {
+      adds: [],
+      addedIds: new Set<number>(),
+      n: null,
+      parentNode: null,
+      parentId: -1,
+      nextSibling: null,
+      ancestorBad: false,
+      missingParents: new Set<Node>(),
+      iter: null,
+      curr: null,
+      payload: null,
+    };
+    this.session = s;
+    return s;
+  }
 
-    const adds: addedNodeMutation[] = [];
-    const addedIds = new Set<number>();
+  private advance(s: EmitSession): EmitPayload {
+    const adds = s.adds;
+    const addedIds = s.addedIds;
 
     while (this.mapRemoves.length) {
       this.mirror.removeNodeFromMap(this.mapRemoves.shift()!);
     }
 
-    for (const n of this.movedSet) {
-      const parentNode = dom.parentNode(n);
+    for (const moved of this.movedSet) {
+      const parentNode = dom.parentNode(moved);
       if (
         this.removesSubTreeCache.has(parentNode as Node) &&
         !this.movedSet.has(parentNode as Node)
       ) {
         continue;
       }
-      this.addedSet.add(n);
+      this.addedSet.add(moved);
     }
 
-    let n: Node | null = null;
-    let parentNode: Node | null = null;
-    let parentId = -1;
-    let nextSibling: Node | null = null;
-    let ancestorBad = false;
-    const missingParents = new Set<Node>();
-    const iter = this.addedSet.values();
-    let curr = iter.next();
+    s.iter = this.addedSet.values();
+    let curr = (s.curr = s.iter.next()) as IteratorResult<Node>;
     while (this.addedSet.size) {
-      if (n !== null && this.addedSet.has(dom.previousSibling(n) as Node)) {
+      if (s.n !== null && this.addedSet.has(dom.previousSibling(s.n) as Node)) {
         // reuse parentNode, parentId, ancestorBad
-        nextSibling = n; // n is a good next sibling
-        n = dom.previousSibling(n) as Node;
+        s.nextSibling = s.n; // s.n is a good next sibling
+        s.n = dom.previousSibling(s.n) as Node;
       } else {
         if (!this.addedSet.has(curr.value as Node)) {
           // having the `iter` here rather than picking directly from this.addedSet
           // ensures we don't get caught re-traversing 'tombstones' in the Set
           // (we reuse curr in multiple iterations until it's ancestors and nextSiblings are serialized)
-          curr = iter.next();
+          curr = s.iter!.next();
+          s.curr = curr;
         }
-        n = curr.value as Node;
+        s.n = curr.value as Node;
 
         // eslint-disable-next-line no-constant-condition
         while (true) {
-          parentNode = dom.parentNode(n);
-          if (this.addedSet.has(parentNode as Node)) {
+          s.parentNode = dom.parentNode(s.n as Node);
+          if (this.addedSet.has(s.parentNode as Node)) {
             // start at top of added tree so as not to serialize children before their parents (parentId requirement)
-            n = parentNode as Node;
+            s.n = s.parentNode as Node;
             continue;
           }
           break;
         }
 
-        if (missingParents.has(parentNode as Node)) {
-          parentNode = null;
-        } else if (parentNode) {
+        if (s.missingParents.has(s.parentNode as Node)) {
+          s.parentNode = null;
+        } else if (s.parentNode) {
           // we have a new parentNode for a 'row' of DOM children
           // perf: we reuse these calculations across all child nodes
 
-          if (!inDom(parentNode)) {
-            ancestorBad = true;
+          if (!inDom(s.parentNode)) {
+            s.ancestorBad = true;
           } else {
-            ancestorBad =
-              isSelfOrAncestorInSet(this.droppedSet, parentNode) ||
-              this.removesSubTreeCache.has(parentNode);
+            s.ancestorBad =
+              isSelfOrAncestorInSet(this.droppedSet, s.parentNode) ||
+              this.removesSubTreeCache.has(s.parentNode);
 
-            if (ancestorBad && isSelfOrAncestorInSet(this.movedSet, n)) {
+            if (s.ancestorBad && isSelfOrAncestorInSet(this.movedSet, s.n as Node)) {
               // not bad, just moved
-              ancestorBad = false;
+              s.ancestorBad = false;
             }
           }
 
-          if (this.addedSet.has(dom.lastChild(parentNode) as Node)) {
+          if (this.addedSet.has(dom.lastChild(s.parentNode) as Node)) {
             // jump instead of crawling nextSibling to nextSibling
-            n = dom.lastChild(parentNode) as Node;
-            nextSibling = null;
+            s.n = dom.lastChild(s.parentNode) as Node;
+            s.nextSibling = null;
           } else {
             // eslint-disable-next-line no-constant-condition
             while (true) {
-              nextSibling = dom.nextSibling(n);
-              if (this.addedSet.has(nextSibling as Node)) {
+              s.nextSibling = dom.nextSibling(s.n as Node);
+              if (this.addedSet.has(s.nextSibling as Node)) {
                 // keep going as we can't serialize a node before it's next sibling (nextId requirement)
-                n = nextSibling as Node;
+                s.n = s.nextSibling as Node;
                 continue;
               }
               break;
             }
           }
 
-          parentId = isShadowRoot(parentNode)
-            ? this.mirror.getId(getShadowHost(n))
-            : this.mirror.getId(parentNode);
+          s.parentId = isShadowRoot(s.parentNode)
+            ? this.mirror.getId(getShadowHost(s.n as Node))
+            : this.mirror.getId(s.parentNode);
 
           // If the node is the direct child of a shadow root, we treat the shadow host as its parent node.
           if (
-            parentId === -1 &&
-            parentNode.nodeType === Node.DOCUMENT_FRAGMENT_NODE
+            s.parentId === -1 &&
+            s.parentNode.nodeType === Node.DOCUMENT_FRAGMENT_NODE
           ) {
-            const shadowHost = dom.host(parentNode as ShadowRoot);
-            parentId = this.mirror.getId(shadowHost);
+            const shadowHost = dom.host(s.parentNode as ShadowRoot);
+            s.parentId = this.mirror.getId(shadowHost);
           }
         }
       }
 
-      this.addedSet.delete(n); // don't re-iterate
+      this.addedSet.delete(s.n as Node); // don't re-iterate
 
-      if (!parentNode || parentId === -1) {
-        missingParents.add(n); // ensure any added child nodes can also early-out
+      if (!s.parentNode || s.parentId === -1) {
+        s.missingParents.add(s.n as Node); // ensure any added child nodes can also early-out
         continue;
-      } else if (ancestorBad) {
+      } else if (s.ancestorBad) {
         // it's possible we could unify missingParents and this.droppedSet
         // but would need to check the subtleties
-        this.droppedSet.add(n);
+        this.droppedSet.add(s.n as Node);
         continue;
       }
 
       let cssCaptured = false;
-      if (n.nodeType === Node.TEXT_NODE) {
-        const parentTag = (parentNode as Element).tagName;
+      if ((s.n as Node).nodeType === Node.TEXT_NODE) {
+        const parentTag = (s.parentNode as Element).tagName;
         if (parentTag === 'TEXTAREA') {
           // genTextAreaValueMutation already called via parent
           continue;
-        } else if (parentTag === 'STYLE' && addedIds.has(parentId)) {
+        } else if (parentTag === 'STYLE' && addedIds.has(s.parentId)) {
           // css content will be recorded via parent's _cssText attribute when
           // mutation adds entire <style> element
           cssCaptured = true;
         }
       }
 
-      let nextId = nextSibling ? this.mirror.getId(nextSibling) : null;
+      let nextId = s.nextSibling ? this.mirror.getId(s.nextSibling) : null;
       while (nextId === IGNORED_NODE) {
-        nextSibling = nextSibling && dom.nextSibling(nextSibling);
-        nextId = nextSibling && this.mirror.getId(nextSibling);
+        s.nextSibling = s.nextSibling && dom.nextSibling(s.nextSibling);
+        nextId = s.nextSibling && this.mirror.getId(s.nextSibling);
       }
       if (nextId === -1) {
         // sibling not included in addedNodes, but
         // no id as not yet serialized?
         console.warn(
           "Couldn't record new node. Couldn't find mirror id for nextSibling:",
-          nextSibling,
+          s.nextSibling,
         );
-        n = null; // don't iterate to previousSibling as we haven't successful serialized this node
+        s.n = null; // don't iterate to previousSibling as we haven't successful serialized this node
         continue;
       }
-      const sn = serializeNodeWithId(n, {
+      const sn = serializeNodeWithId(s.n as Node, {
         doc: this.doc,
         mirror: this.mirror,
         blockClass: this.blockClass,
@@ -327,10 +388,10 @@ export default class MutationBuffer {
               currentN as HTMLLinkElement,
             );
           }
-          if (hasShadowRoot(n as Node)) {
+          if (hasShadowRoot(s.n as Node)) {
             // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
             this.shadowDomManager.addShadowRoot(
-              dom.shadowRoot(n as Node)!,
+              dom.shadowRoot(s.n as Node)!,
               this.doc,
             );
           }
@@ -346,7 +407,7 @@ export default class MutationBuffer {
       });
       if (sn) {
         adds.push({
-          parentId,
+          parentId: s.parentId,
           nextId,
           node: sn,
         });
@@ -354,7 +415,7 @@ export default class MutationBuffer {
       }
     }
 
-    const payload = {
+    s.payload = {
       texts: this.texts
         .map((text) => {
           const n = text.node;
@@ -403,6 +464,13 @@ export default class MutationBuffer {
       removes: this.removes,
       adds,
     };
+    return s.payload;
+  }
+
+  private finalizeSession(payload: EmitPayload): void {
+    if (!this.session) {
+      return;
+    }
     // payload may be empty if the mutations happened in some blocked elements
     if (
       !payload.texts.length &&
@@ -410,6 +478,7 @@ export default class MutationBuffer {
       !payload.removes.length &&
       !payload.adds.length
     ) {
+      this.session = null;
       return;
     }
 
@@ -425,7 +494,8 @@ export default class MutationBuffer {
     this.movedMap = {};
 
     this.mutationCb(payload);
-  };
+    this.session = null;
+  }
 
   private genTextAreaValueMutation = (textarea: HTMLTextAreaElement) => {
     let item = this.attributeMap.get(textarea);
@@ -718,7 +788,7 @@ function processRemoves(n: Node, cache: Set<Node>) {
   const queue = [n];
 
   while (queue.length) {
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+    // eslint-disable-next-line no-non-null-assertion
     const next = queue.pop()!;
     if (cache.has(next)) continue;
     cache.add(next);
