@@ -28,6 +28,11 @@ export type {
   AsyncMutationProcessing,
   AsyncMutationProcessingOptions,
 } from './types';
+export type {
+  PrismSchedulingStats,
+  PrismStopHandler,
+  SliceDiagnostics,
+} from './record/mutation-scheduler';
 
 const { addCustomEvent, addAnnotation } = record;
 const { freezePage } = record;

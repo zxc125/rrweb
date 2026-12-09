@@ -360,3 +360,12 @@ export function createYieldToMain(
     }
   }
 }
+
+/**
+ * [p27-c2/f6] The record stop closure augmented with prism scheduling
+ * telemetry. Present when any buffer of the record had slicing enabled;
+ * consumers (sdk S3) must treat the property as optional.
+ */
+export type PrismStopHandler = (() => void) & {
+  __prismScheduling?: PrismSchedulingStats;
+};

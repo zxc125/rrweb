@@ -42,19 +42,10 @@ import {
 } from './error-handler';
 import {
   aggregateSchedulingStats,
-  type PrismSchedulingStats,
+  type PrismStopHandler,
 } from './mutation-scheduler';
 import type MutationBuffer from './mutation';
 import dom from '@rrweb/utils';
-
-/**
- * [p27-c2/f6] Stop closure augmented with prism scheduling telemetry.
- * Present when any buffer of the record had slicing enabled; consumers
- * (sdk S3) must treat the property as optional.
- */
-type PrismStopHandler = (() => void) & {
-  __prismScheduling?: PrismSchedulingStats;
-};
 
 let wrappedEmit!: (e: eventWithoutTime, isCheckout?: boolean) => void;
 
