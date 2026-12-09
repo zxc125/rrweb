@@ -39,3 +39,4 @@ vite.config.ts.timestamp-*
 
 # bundle analysis files
 *-bundle-analysis.html
+prism-publish/

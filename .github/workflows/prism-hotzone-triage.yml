@@ -1,0 +1,45 @@
+# [p27] Monthly hot-zone triage — machine guard for prism locked decision #5.
+# Diffes the fork's hot-zone files against upstream main since the fork
+# baseline and asserts the slicing anchors still exist upstream (L1 记账不动 /
+# L2 评估重放成本 / L3 re-anchor 决策点). Runs on push to the prism branch
+# (cheap sanity) and monthly (the real triage cadence).
+#
+# NOTE on scheduling (three forks-specific gotchas):
+#  1. GitHub schedules only run the workflow file as it exists on the repo's
+#     DEFAULT branch — this file living only on prism/** means the cron does
+#     NOT fire until it lands on the default branch. The primary triage
+#     cadence is therefore LOCAL: run `scripts/hotzone-diff.sh upstream/main`
+#     monthly and append the outcome to docs/上游跟踪/rrweb-fork-triage.md.
+#  2. Scheduled workflows are disabled by default on forks — enable once in
+#     the Actions tab if/when this file reaches the default branch.
+#  3. GitHub auto-disables schedules after 60 days of repo inactivity — a
+#     quiet L1 stretch silently kills the cron; the local cadence is the
+#     backstop.
+name: prism-hotzone-triage
+
+on:
+  push:
+    branches: [prism/**]
+    paths:
+      - 'packages/rrweb/src/record/**'
+      - 'scripts/hotzone-diff.sh'
+  schedule:
+    - cron: '0 3 8 * *' # monthly on the 8th, 03:00 UTC
+  workflow_dispatch:
+
+jobs:
+  hotzone:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Add upstream remote & fetch
+        run: |
+          git remote add upstream https://github.com/rrweb-io/rrweb.git || true
+          git fetch upstream main
+      - name: Hot-zone diff assertion
+        run: bash scripts/hotzone-diff.sh upstream/main
+      - name: Record triage outcome (L1 short-circuits above)
+        if: success()
+        run: echo "triage outcome: L1/L2 pass — append details to the monthly triage log if L2"
