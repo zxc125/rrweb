@@ -40,7 +40,21 @@ import {
   registerErrorHandler,
   unregisterErrorHandler,
 } from './error-handler';
+import {
+  aggregateSchedulingStats,
+  type PrismSchedulingStats,
+} from './mutation-scheduler';
+import type MutationBuffer from './mutation';
 import dom from '@rrweb/utils';
+
+/**
+ * [p27-c2/f6] Stop closure augmented with prism scheduling telemetry.
+ * Present when any buffer of the record had slicing enabled; consumers
+ * (sdk S3) must treat the property as optional.
+ */
+type PrismStopHandler = (() => void) & {
+  __prismScheduling?: PrismSchedulingStats;
+};
 
 let wrappedEmit!: (e: eventWithoutTime, isCheckout?: boolean) => void;
 
@@ -100,6 +114,7 @@ function record<T = eventWithTime>(
     keepIframeSrcFn = () => false,
     ignoreCSSAttributes = new Set([]),
     errorHandler,
+    asyncMutationProcessing,
   } = options;
 
   registerErrorHandler(errorHandler);
@@ -304,6 +319,14 @@ function record<T = eventWithTime>(
 
   const processedNodeManager = new ProcessedNodeManager();
 
+  /**
+   * [p27-c2/f6] Buffers created by THIS record (main document, shadow
+   * roots, iframe documents). The stop closure drains exactly these — the
+   * module-level `mutationBuffers` set is shared across record instances
+   * and gets emptied by the handler pass before drain time.
+   */
+  const mutationBufferRegistry = new Set<MutationBuffer>();
+
   canvasManager = new CanvasManager({
     recordCanvas,
     mutationCb: wrappedCanvasMutationEmit,
@@ -337,6 +360,10 @@ function record<T = eventWithTime>(
       canvasManager,
       keepIframeSrcFn,
       processedNodeManager,
+      // [p27-c2] shadow-root buffers slice (and register) like the main
+      // document buffer — BypassOptions derives from MutationBufferParam
+      asyncMutationProcessing,
+      mutationBufferRegistry,
     },
     mirror,
   });
@@ -363,6 +390,11 @@ function record<T = eventWithTime>(
     shadowDomManager.init();
 
     canvasManager.lock();
+    // [p27-c2] flush any in-flight sliced session before the lock window so
+    // the snapshot serializes a settled mirror (its payload emits first,
+    // matching the original synchronous-emit-before-checkout ordering;
+    // frozen/locked buffers are skipped and keep upstream semantics).
+    mutationBuffers.forEach((buf) => buf.prepareForFullSnapshot());
     mutationBuffers.forEach((buf) => buf.lock()); // don't allow any mirror modifications during snapshotting
     const node = snapshot(document, {
       mirror,
@@ -543,6 +575,10 @@ function record<T = eventWithTime>(
           processedNodeManager,
           canvasManager,
           ignoreCSSAttributes,
+          // [p27-c2] flows to every mutation buffer of this record
+          // (main document here, shadow roots/iframe docs via bypassOptions)
+          asyncMutationProcessing,
+          mutationBufferRegistry,
           plugins:
             plugins
               ?.filter((p) => p.observer)
@@ -616,7 +652,11 @@ function record<T = eventWithTime>(
         ),
       );
     }
-    return () => {
+    const stop: PrismStopHandler = () => {
+      // [p27-c2/f6] stop this record's buffers first: kill tick chains and
+      // drop intake before the handler pass disconnects the observers.
+      const buffers = Array.from(mutationBufferRegistry);
+      buffers.forEach((buf) => buf.markStopped());
       [...handlers, ...iframeObservers.values()].forEach((handler) => {
         try {
           handler();
@@ -638,12 +678,24 @@ function record<T = eventWithTime>(
       });
       iframeObservers.clear();
       iframeManager.destroy();
+      // [p27-c2/f6] bounded synchronous flush of in-flight sessions and
+      // queued batches, BEFORE processedNodeManager.destroy() drops the
+      // node references they hold. Bypasses frozen/locked by design (D19:
+      // stop unconditionally flushes). Aggregated telemetry lands on
+      // stop.__prismScheduling for sdk S3 to forward.
+      const drains = buffers.map((buf) => buf.drainSync());
+      const sliceEnabled = buffers.some((buf) => buf.isSliceEnabled());
+      const stats = aggregateSchedulingStats(buffers, drains);
       processedNodeManager.destroy();
       shadowDomManager.reset();
       canvasManager.reset();
       recording = false;
       unregisterErrorHandler();
+      if (sliceEnabled) {
+        stop.__prismScheduling = stats;
+      }
     };
+    return stop;
   } catch (error) {
     // TODO: handle internal error
     console.warn(error);

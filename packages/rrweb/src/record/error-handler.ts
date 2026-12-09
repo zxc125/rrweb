@@ -34,3 +34,14 @@ export const callbackWrapper = <T extends Callback>(cb: T): T => {
 
   return rrwebWrapped;
 };
+
+/**
+ * [p27-c2] Dispatch an error to the registered errorHandler without
+ * throwing. Async slice ticks run outside `callbackWrapper`'s try/catch,
+ * so the pipeline calls this explicitly. Returns true when a handler
+ * claimed the error (returned true).
+ */
+export function dispatchErrorToHandler(error: unknown): boolean {
+  if (!errorHandler) return false;
+  return errorHandler(error) === true;
+}

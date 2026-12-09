@@ -85,6 +85,10 @@ export function initMutationObserver(
 ): listenerHandler {
   const mutationBuffer = new MutationBuffer();
   mutationBuffers.add(mutationBuffer);
+  // [p27-c2/f6] track per-record ownership — the shared `mutationBuffers`
+  // set cannot be used by the stop closure (other record() instances'
+  // buffers live there too, and handler() empties this set).
+  options.mutationBufferRegistry?.add(mutationBuffer);
   // see mutation.ts for details
   mutationBuffer.init(options);
   const [ObserverCtor, releaseObserverConstructor] = mutationObserverCtor();
