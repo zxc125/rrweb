@@ -9,11 +9,13 @@
  * needs exactly that). Budget 0 = pause after every record/segment item;
  * a huge budget = one tick per batch (≈∞ for batch content).
  *
- * Upstream caveat honored by every multi-batch scenario: a node whose next
- * sibling is not yet serialized is skipped with upstream's
- * "Couldn't find mirror id for nextSibling" warning (2.4.0 semantics) —
- * so batches append into per-batch container slots, never as body siblings
- * across batch boundaries.
+ * Upstream caveat, AMENDED by the P27-fix (see the "P27-fix cross-batch
+ * pending nextSibling" describe below): upstream 2.4.0 skipped a node whose
+ * next sibling had no mirror id ("Couldn't find mirror id for nextSibling"
+ * warn + drop). The fork now walks past unrecorded siblings like
+ * IGNORED_NODE ones, so cross-batch body siblings survive; the pre-existing
+ * multi-batch scenarios below still keep batches in per-batch container
+ * slots to stay independent of anchoring semantics.
  *
  * Buffer-level payloads carry no timestamps (wrappedEmit stamps them at
  * mutationCb, i.e. finalize order) — so golden equivalence asserts
@@ -1279,5 +1281,107 @@ describe('T14 move & live-walk removal', () => {
     // idNodeMap probes (nodeMetaMap survives removals by upstream design)
     expect(mirror.has(rootId)).toBe(false);
     expect(mirror.getNode(rootId)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P27-fix — cross-batch pending nextSibling (-1)  (bond-sat bug, 2026-12-10)
+//
+// Repro of the virtual-scroll bug: while a sliced session is in flight, the
+// host inserts new DOM siblings inside a yield window (Vue flushJobs); their
+// records queue whole into pendingBatches, so when the in-flight session
+// packs, a just-added node's live nextSibling is connected but has no mirror
+// id (-1). Upstream 2.4.0 semantics: console.warn with the raw DOM node +
+// drop the node (`s.n = null`) — and because the dropped node never enters
+// the mirror, every earlier sibling of the same inserted run cascades into
+// -1 and drops too (each emitting another warn).
+//
+// Pre-fix, the sliced leg of the golden test below failed with exactly:
+//   warn×2 "Couldn't record new node. Couldn't find mirror id for
+//   nextSibling: <div data-run="x">…" — adds=['x'] (n1/n2 dropped)
+// The fix walks past unrecorded siblings like IGNORED_NODE ones; walking off
+// the chain end yields nextId=null → append-at-end, and the node enters the
+// mirror so the cascade self-heals (n2 registers, n1 anchors to n2, X
+// appends → replay order converges with the sync path).
+// ---------------------------------------------------------------------------
+
+describe('P27-fix cross-batch pending nextSibling (-1)', () => {
+  function buildRun(ctx: RunContext) {
+    const { doc, slots } = ctx;
+    const slot = slots[0];
+    const n1 = doc.createElement('div');
+    const n2 = doc.createElement('div');
+    n1.setAttribute('data-run', 'n1');
+    n2.setAttribute('data-run', 'n2');
+    slot.appendChild(n1);
+    slot.appendChild(n2);
+    const x = doc.createElement('div');
+    x.setAttribute('data-run', 'x');
+    return { n1, n2, x, slot };
+  }
+
+  function addTags(payloads: unknown[]): string[] {
+    return payloads.flatMap((p) =>
+      (p as { adds: { node: { attributes?: Record<string, string> } }[] })
+        .adds.map((a) => a.node.attributes?.['data-run'] ?? '?'),
+    );
+  }
+
+  it('sync control leg: X arriving after batch A packed never hits -1', async () => {
+    const ctx = setupDoc(1);
+    const emitted: unknown[] = [];
+    const warnSpy = vi.spyOn(console, 'warn');
+    const buffer = createBuffer(ctx.doc, ctx.mirror, (p) => emitted.push(p));
+    const { n1, n2, x, slot } = buildRun(ctx);
+
+    buffer.processMutations([childListMutation(slot, [n1, n2])]);
+    slot.appendChild(x); // host inserts after batch A fully packed
+    buffer.processMutations([childListMutation(slot, [x])]);
+
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(addTags(emitted)).toEqual(['n2', 'n1', 'x']); // jump+left-walk order
+    expect(ctx.mirror.getId(n1)).toBeGreaterThan(0);
+    expect(ctx.mirror.getId(n2)).toBeGreaterThan(0);
+  });
+
+  it('sliced leg: pending X is absorbed — nodes kept, no warn, golden-equals sync', async () => {
+    // sync baseline: identical DOM script, no slicing
+    const ctxS = setupDoc(1);
+    const syncEmitted: unknown[] = [];
+    const syncBuffer = createBuffer(ctxS.doc, ctxS.mirror, (p) =>
+      syncEmitted.push(p),
+    );
+    const s = buildRun(ctxS);
+    syncBuffer.processMutations([childListMutation(s.slot, [s.n1, s.n2])]);
+    s.slot.appendChild(s.x);
+    syncBuffer.processMutations([childListMutation(s.slot, [s.x])]);
+
+    // sliced leg: X lands in the DOM + pendingBatches while session A flies
+    const ctx = setupDoc(1);
+    const emitted: unknown[] = [];
+    const warnSpy = vi.spyOn(console, 'warn');
+    const manual = createManualYield();
+    const buffer = createBuffer(
+      ctx.doc,
+      ctx.mirror,
+      (p) => emitted.push(p),
+      { enabled: true, budgetMs: 0 },
+      manual.yieldFn,
+    );
+    const { n1, n2, x, slot } = buildRun(ctx);
+
+    buffer.processMutations([childListMutation(slot, [n1, n2])]); // parked
+    slot.appendChild(x); // host-side insert inside the yield window
+    buffer.processMutations([childListMutation(slot, [x])]); // → pendingBatches
+    await manual.flushAll();
+
+    // THE FIX: no warn, nothing dropped, mirror intact, order converges.
+    // (Pre-fix this leg warned twice and dropped n1/n2 entirely.)
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(ctx.mirror.getId(n1)).toBeGreaterThan(0);
+    expect(ctx.mirror.getId(n2)).toBeGreaterThan(0);
+    expect(ctx.mirror.getId(x)).toBeGreaterThan(0);
+    expect(addTags(emitted)).toEqual(['n2', 'n1', 'x']);
+    expect(canonicalize(emitted)).toEqual(canonicalize(syncEmitted));
   });
 });

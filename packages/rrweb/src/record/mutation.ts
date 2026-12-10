@@ -46,6 +46,43 @@ import { dispatchErrorToHandler } from './error-handler';
 const moveKey = (id: number, parentId: number) => `${id}@${parentId}`;
 
 /**
+ * [p27-fix] nextSibling -1 walk absorption (bond-sat virtual-scroll bug,
+ * 2026-12-10). Under async slicing a sibling can be live in the DOM but not
+ * yet recorded: its batch is queued whole into pendingBatches (intake
+ * suspension), so when the in-flight session packs, a just-added node's
+ * `nextSibling` resolves to mirror.getId(...) === -1. Upstream 2.4.0 handled
+ * that with console.warn + `n = null` (drop) — but the dropped node never
+ * enters the mirror, so every earlier sibling of the same inserted run
+ * cascades into -1 and drops too (one yield-window hit wipes a whole run).
+ * We instead walk past unrecorded siblings exactly like IGNORED_NODE ones:
+ * anchor to the next recorded sibling, or append at chain end
+ * (nextId=null → replay appendChild; later add events re-anchor transient
+ * order). The node itself is serialized and enters the mirror, healing the
+ * cascade.
+ */
+const NEXT_SIBLING_WALK_LIMIT = 256;
+const NEXT_SIBLING_FALLBACK_PREFIX =
+  "[p27] couldn't anchor new node to a recorded nextSibling (walk guard tripped), using append-at-end fallback;";
+let nextSiblingFallbackCount = 0;
+let nextSiblingFallbackLastLogAt = 0;
+function nextSiblingFallbackDebug(n: Node | null): void {
+  nextSiblingFallbackCount++;
+  const now = monotonicNow();
+  if (now - nextSiblingFallbackLastLogAt < 5000) return;
+  nextSiblingFallbackLastLogAt = now;
+  const summary = n
+    ? `${n.nodeName}(nodeType=${n.nodeType},isConnected=${n.isConnected})`
+    : 'null';
+  // Compact string summary only — never the raw DOM node: host log pipes
+  // serialize console args to disk (IPC cost + accidental node retention).
+  console.debug(
+    NEXT_SIBLING_FALLBACK_PREFIX,
+    `#${nextSiblingFallbackCount}`,
+    summary,
+  );
+}
+
+/**
  * [p27-c1] Per-emit payload, aligned with the shape consumed by
  * `observerParam['mutationCb']`.
  */
@@ -547,19 +584,25 @@ export default class MutationBuffer {
         }
 
         let nextId = s.nextSibling ? this.mirror.getId(s.nextSibling) : null;
-        while (nextId === IGNORED_NODE) {
+        // [p27-fix] -1 = sibling live in the DOM but unrecorded (typically a
+        // pending batch under async slicing). Walk past it like IGNORED_NODE
+        // instead of dropping the node — see nextSiblingFallbackDebug above.
+        let nextSiblingWalkSteps = 0;
+        while (
+          (nextId === IGNORED_NODE || nextId === -1) &&
+          s.nextSibling &&
+          ++nextSiblingWalkSteps <= NEXT_SIBLING_WALK_LIMIT
+        ) {
           s.nextSibling = s.nextSibling && dom.nextSibling(s.nextSibling);
           nextId = s.nextSibling && this.mirror.getId(s.nextSibling);
         }
         if (nextId === -1) {
-          // sibling not included in addedNodes, but
-          // no id as not yet serialized?
-          console.warn(
-            "Couldn't record new node. Couldn't find mirror id for nextSibling:",
-            s.nextSibling,
-          );
-          s.n = null; // don't iterate to previousSibling as we haven't successful serialized this node
-          continue;
+          // [p27-fix] only reachable when the walk guard tripped (pathological
+          // sibling chain). Fall back to append-at-end instead of dropping:
+          // keep the node in the stream AND the mirror.
+          nextSiblingFallbackDebug(s.nextSibling);
+          s.nextSibling = null;
+          nextId = null;
         }
         const sn = serializeNodeWithId(s.n as Node, {
           doc: this.doc,
