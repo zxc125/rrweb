@@ -72,6 +72,7 @@ mv "$TARBALL" "$OUT_DIR/"
 echo "staged: $OUT_DIR/$TARBALL"
 echo
 echo "==> manual publish step (requires npm token scoped to @prism-obs/rrweb):"
-echo "    npm publish $OUT_DIR/$TARBALL --access public"
+echo "    npm publish $OUT_DIR/$TARBALL --access public --tag prism"
+echo "    (--tag is mandatory: prerelease versions are rejected without an explicit tag)"
 echo "==> verify after publish:"
 echo "    npm view $NAME versions"
